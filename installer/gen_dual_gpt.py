@@ -1,28 +1,48 @@
 #!/usr/bin/env python3
 """
-gen_dual_gpt.py - Generate Qualcomm ABL-compatible Dual-Boot gpt_both0.bin
+gen_dual_gpt.py - Generate Qualcomm ABL-compatible Adaptive Dual-Boot gpt_both0.bin
 for Xiaomi Pad 6S Pro 12.4 (sheng, SM8550, UFS 4.0 4096-byte logical sectors).
 
-Preserves official partitions 1..28 (including super, devinfo, misc, frp, etc.)
-bit-for-bit (matching official OS3.0.303.0 gpt_both0.bin Type GUIDs, Unique
-GUIDs, Disk GUID, attributes, and npe=32), shrinks ONLY partition 29
-(userdata), and appends:
-  - part 30: winesp   (300 MiB, EFI System Partition)
-  - part 31: winstage (9 GiB,   Microsoft Basic Data, WinPE staging)
-  - part 32: win11    (N GiB,   Microsoft Basic Data, Windows 11 NTFS)
-
-Flashed directly via `fastboot flash partition:0 gpt_both0.bin` in 0.05s on
-macOS, Linux, and Windows (HyperOS 1/2/3 compatible, no staging Linux needed!).
+Features:
+  - Adaptive proportional storage sizing across 256 GB / 512 GB / 1 TB+ UFS SKUs:
+      --ratio 50:50 (or 40:60, 30:70, custom H:W)
+      --ratio-basis total  (default: Android system+userdata vs ESP+stage+win11)
+                    usable (splits only allocatable user space after fixed partitions)
+      --win-gb <N>         (legacy explicit Windows size in GiB)
+  - Re-partition recovery via --extra-sizes (sums existing winesp+winstage+win11
+    with userdata when re-running on an already dual-booted tablet).
+  - Cross-ROM anti-brick protection:
+      --verify-sizes super=...,rescue=...,metadata=...,devinfo=...,misc=...
+      --base-gpt <live_or_rom_gpt_both0.bin> (preserves Disk GUID and partitions 1..28
+                                              verbatim from customer's exact ROM!)
+  - Stage partition layout:
+      --stage-layout tail    (default: part29 userdata, part30 winesp, part31 win11,
+                              part32 winstage -> enables zero-copy post-install reclaim!)
+      --stage-layout classic (legacy:  part29 userdata, part30 winesp, part31 winstage,
+                              part32 win11)
 """
 from __future__ import annotations
 
 import argparse
+import json
 import struct
 import uuid
 import zlib
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 LBS = 4096
+ALIGN_SECTORS = 256  # 1 MiB = 256 x 4 KiB sectors
+GIB = 1024 ** 3
+MIB = 1024 ** 2
+
+MIN_ANDROID_GIB_RATIO = 32
+MIN_WIN_GIB_RATIO = 64
+MIN_ANDROID_GIB_LEGACY = 16
+MIN_WIN_GIB_LEGACY = 32
+MIN_ESP_MIB = 300
+DEFAULT_ESP_MIB = 512
+DEFAULT_STAGE_GIB = 9
 
 # Official sheng LUN 0 (sda) Disk GUID & partitions 1..28 from OS3.0.303.0 gpt_both0.bin
 # Tuple: (name, type_guid_le_hex, unique_guid_le_hex, first_lba, last_lba, attrs)
@@ -66,56 +86,355 @@ ESP_TYPE_HEX        = "28732ac11ff8d211ba4b00a0c93ec93b"  # C12A7328-F81F-11D2-B
 BASIC_TYPE_HEX      = "a2a0d0ebe5b9334487c068b6b72699c7"  # EBD0A0A2-B9E5-4433-87C0-68B6B72699C7
 
 
-def build_gpt_both0(userdata_bytes: int, win_gb: int, out_path: Path) -> None:
-    u_sectors = userdata_bytes // LBS
-    last_usable = USERDATA_FIRST_LBA + u_sectors - 1
-    total_lba = last_usable + 6  # 1 backup header + 4 backup entry sectors + 1
+@dataclass
+class BaseGptTemplate:
+    disk_guid_hex: str
+    first_usable_lba: int
+    parts_1_28: list[tuple[str, str, str, int, int, int]]
+    userdata_first_lba: int
+    userdata_type_hex: str
+    userdata_unique_hex: str
+    userdata_attrs: int
+    source: str
 
-    esp_sec   = (300 * 1024 * 1024) // LBS        # 300 MiB (>65525 4K clusters for Windows FAT32)
-    stage_sec = (9 * 1024 * 1024 * 1024) // LBS   # 9 GiB
-    win_sec   = (win_gb * 1024 * 1024 * 1024) // LBS
-    min_and   = (16 * 1024 * 1024 * 1024) // LBS
-    need_sec  = esp_sec + stage_sec + win_sec
-    if u_sectors < need_sec + min_and:
-        raise ValueError(f"userdata too small ({u_sectors * LBS // (1024**3)} GiB) for {win_gb} GiB Windows + 9 GiB stage + 16 GiB Android!")
 
-    new_u_last  = ((last_usable - need_sec) // 256) * 256 - 1
-    esp_first   = new_u_last + 1
-    esp_last    = esp_first + esp_sec - 1
-    stage_first = esp_last + 1
-    stage_last  = stage_first + stage_sec - 1
-    win_first   = stage_last + 1
-    win_last    = last_usable
+@dataclass
+class PartitionPlan:
+    nominal_sku: str
+    disk_usable_bytes: int
+    android_fixed_bytes: int
+    total_tail_bytes: int
+    ratio_hyper_pct: float
+    ratio_win_pct: float
+    ratio_basis: str
+    stage_layout: str
+    esp_part: int
+    win_part: int
+    stage_part: int
+    userdata_first: int
+    userdata_last: int
+    userdata_bytes: int
+    esp_first: int
+    esp_last: int
+    esp_bytes: int
+    win_first: int
+    win_last: int
+    win_bytes: int
+    stage_first: int
+    stage_last: int
+    stage_bytes: int
+    win_after_reclaim_bytes: int
+    hyper_total_share_pct: float
+    win_total_share_pct: float
+    last_usable_lba: int
+    total_lba: int
+    base_gpt_source: str
 
-    all_parts = list(OFFICIAL_PARTS_1_28) + [
-        ("userdata", USERDATA_TYPE_HEX, USERDATA_UNIQUE_HEX, USERDATA_FIRST_LBA, new_u_last, 0),
-        ("winesp",   ESP_TYPE_HEX,      uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.winesp").bytes_le.hex(),   esp_first,   esp_last,   0),
-        ("winstage", BASIC_TYPE_HEX,    uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.winstage").bytes_le.hex(), stage_first, stage_last, 0),
-        ("win11",    BASIC_TYPE_HEX,    uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.win11").bytes_le.hex(),    win_first,   win_last,   0),
-    ]
+
+def default_base_template() -> BaseGptTemplate:
+    return BaseGptTemplate(
+        disk_guid_hex=OFFICIAL_DISK_GUID,
+        first_usable_lba=6,
+        parts_1_28=list(OFFICIAL_PARTS_1_28),
+        userdata_first_lba=USERDATA_FIRST_LBA,
+        userdata_type_hex=USERDATA_TYPE_HEX,
+        userdata_unique_hex=USERDATA_UNIQUE_HEX,
+        userdata_attrs=0,
+        source="builtin-OS3.0.303.0",
+    )
+
+
+def load_base_gpt(path: Path) -> BaseGptTemplate:
+    """Parse a 4K-sector gpt_both0.bin (or raw LUN0 dump >= 6 sectors) verbatim."""
+    raw = path.read_bytes()
+    if len(raw) < 6 * LBS:
+        raise ValueError(f"Base GPT too short ({len(raw)} bytes < {6 * LBS}): {path}")
+    pri_hdr = raw[LBS:2 * LBS]
+    if pri_hdr[:8] != b"EFI PART":
+        raise ValueError(f"Base GPT missing 'EFI PART' signature at LBA 1: {path}")
+    hsz = struct.unpack_from("<I", pri_hdr, 12)[0]
+    hcrc = struct.unpack_from("<I", pri_hdr, 16)[0]
+    check_hdr = bytearray(pri_hdr[:hsz])
+    struct.pack_into("<I", check_hdr, 16, 0)
+    if (zlib.crc32(check_hdr) & 0xFFFFFFFF) != hcrc:
+        raise ValueError(f"Base GPT Primary Header CRC32 mismatch: {path}")
+    first_usable, _last_usable = struct.unpack_from("<QQ", pri_hdr, 40)
+    disk_guid_hex = pri_hdr[56:72].hex()
+    ent_lba, num_ent, ent_sz, ent_crc = struct.unpack_from("<QIII", pri_hdr, 72)
+    if ent_lba != 2 or ent_sz != 128 or num_ent < 29 or num_ent > 128:
+        raise ValueError(f"Unsupported base GPT geometry (ent_lba={ent_lba}, npe={num_ent}, esz={ent_sz})")
+    ent_bytes = raw[2 * LBS:2 * LBS + num_ent * ent_sz]
+    if (zlib.crc32(ent_bytes) & 0xFFFFFFFF) != ent_crc:
+        raise ValueError(f"Base GPT Partition Entry Array CRC32 mismatch: {path}")
+
+    parsed: list[tuple[str, str, str, int, int, int]] = []
+    for idx in range(num_ent):
+        o = idx * ent_sz
+        t_hex = ent_bytes[o:o + 16].hex()
+        if t_hex == "00" * 16:
+            continue
+        u_hex = ent_bytes[o + 16:o + 32].hex()
+        flba, llba, attrs = struct.unpack_from("<QQQ", ent_bytes, o + 32)
+        name = ent_bytes[o + 56:o + 128].decode("utf-16le", errors="ignore").rstrip("\x00")
+        parsed.append((name, t_hex, u_hex, flba, llba, attrs))
+
+    if len(parsed) < 29 or parsed[28][0] != "userdata":
+        got = parsed[28][0] if len(parsed) >= 29 else "<missing>"
+        raise ValueError(f"Base GPT partition 29 must be 'userdata' (got '{got}')")
+    udata = parsed[28]
+    return BaseGptTemplate(
+        disk_guid_hex=disk_guid_hex,
+        first_usable_lba=first_usable,
+        parts_1_28=parsed[:28],
+        userdata_first_lba=udata[3],
+        userdata_type_hex=udata[1],
+        userdata_unique_hex=udata[2],
+        userdata_attrs=udata[5],
+        source=f"file:{path.name}",
+    )
+
+
+def verify_protected_sizes(template: BaseGptTemplate, verify_spec: str) -> None:
+    """Abort if any live device protected partition (1..28) disagrees with the GPT template."""
+    if not verify_spec.strip():
+        return
+    by_name = {p[0]: (p[4] - p[3] + 1) * LBS for p in template.parts_1_28}
+    mismatches: list[str] = []
+    for pair in verify_spec.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        if "=" not in pair:
+            raise ValueError(f"Invalid --verify-sizes entry '{pair}' (expected name=bytes)")
+        name, raw_val = pair.split("=", 1)
+        name = name.strip()
+        live_bytes = int(raw_val.strip(), 0)
+        if name not in by_name:
+            raise ValueError(f"Partition '{name}' not found in base GPT parts 1..28")
+        exp_bytes = by_name[name]
+        if live_bytes != exp_bytes:
+            mismatches.append(
+                f"  - {name}: live=0x{live_bytes:x} ({live_bytes // MIB} MiB) != "
+                f"template=0x{exp_bytes:x} ({exp_bytes // MIB} MiB)"
+            )
+    if mismatches:
+        raise ValueError(
+            "ABORT: Live device protected partition size(s) do NOT match GPT template!\n"
+            + "\n".join(mismatches)
+            + "\nProvide the exact device/ROM gpt_both0.bin via --base-gpt before flashing."
+        )
+
+
+def parse_ratio(ratio_str: str) -> tuple[float, float]:
+    """Parse '50:50', '40:60', '35/65', or '60%' (Windows share) into (hyper_pct, win_pct)."""
+    s = ratio_str.strip()
+    if ":" in s or "/" in s:
+        sep = ":" if ":" in s else "/"
+        a_s, b_s = s.split(sep, 1)
+        h, w = float(a_s.strip()), float(b_s.strip())
+        if h <= 0 or w <= 0:
+            raise ValueError(f"Ratio parts must be positive: '{ratio_str}'")
+        tot = h + w
+        return (h * 100.0 / tot, w * 100.0 / tot)
+    if s.endswith("%"):
+        w = float(s[:-1].strip())
+        if not (5.0 <= w <= 95.0):
+            raise ValueError(f"Windows percentage must be 5%..95%: '{ratio_str}'")
+        return (100.0 - w, w)
+    raise ValueError(f"Invalid --ratio '{ratio_str}' (expected e.g. '50:50', '40:60', or '60%')")
+
+
+def nominal_sku_label(disk_usable_bytes: int) -> str:
+    gib = disk_usable_bytes / GIB
+    if gib >= 1500:
+        return "2 TB"
+    if gib >= 750:
+        return "1 TB"
+    if gib >= 360:
+        return "512 GB"
+    if gib >= 180:
+        return "256 GB"
+    return f"{int(round(gib))} GiB"
+
+
+def compute_partition_plan(
+    template: BaseGptTemplate,
+    total_tail_bytes: int,
+    *,
+    ratio: str | None = None,
+    ratio_basis: str = "total",
+    win_gb: int | None = None,
+    esp_mib: int = DEFAULT_ESP_MIB,
+    stage_gib: int = DEFAULT_STAGE_GIB,
+    stage_layout: str = "tail",
+) -> PartitionPlan:
+    if total_tail_bytes % LBS != 0 or total_tail_bytes <= 0:
+        raise ValueError(f"total_tail_bytes must be a positive multiple of {LBS} (got {total_tail_bytes})")
+    if esp_mib < MIN_ESP_MIB:
+        raise ValueError(f"--esp-mib must be >= {MIN_ESP_MIB} for 4K-sector Windows FAT32 (got {esp_mib})")
+    if stage_gib < 2:
+        raise ValueError(f"--stage-gib must be >= 2 (got {stage_gib})")
+    if ratio_basis not in ("total", "usable"):
+        raise ValueError(f"Invalid --ratio-basis '{ratio_basis}'")
+    if stage_layout not in ("tail", "classic"):
+        raise ValueError(f"Invalid --stage-layout '{stage_layout}'")
+
+    u_total_sec = total_tail_bytes // LBS
+    last_usable = template.userdata_first_lba + u_total_sec - 1
+    total_lba = last_usable + 6
+    disk_usable_sec = last_usable - template.first_usable_lba + 1
+    android_fixed_sec = template.userdata_first_lba - template.first_usable_lba
+
+    esp_sec = ((esp_mib * MIB) // LBS + ALIGN_SECTORS - 1) // ALIGN_SECTORS * ALIGN_SECTORS
+    stage_sec = ((stage_gib * GIB) // LBS + ALIGN_SECTORS - 1) // ALIGN_SECTORS * ALIGN_SECTORS
+
+    if win_gb is not None:
+        if ratio is not None:
+            raise ValueError("Specify either --ratio or --win-gb, not both")
+        min_and_sec = (MIN_ANDROID_GIB_LEGACY * GIB) // LBS
+        min_win_sec = (MIN_WIN_GIB_LEGACY * GIB) // LBS
+        target_win_sec = (win_gb * GIB) // LBS
+        if target_win_sec < min_win_sec:
+            raise ValueError(f"--win-gb must be >= {MIN_WIN_GIB_LEGACY} GiB (got {win_gb})")
+        ratio_h_pct, ratio_w_pct = 0.0, 0.0
+    else:
+        eff_ratio = ratio or "50:50"
+        ratio_h_pct, ratio_w_pct = parse_ratio(eff_ratio)
+        frac_win = ratio_w_pct / 100.0
+        min_and_sec = (MIN_ANDROID_GIB_RATIO * GIB) // LBS
+        min_win_sec = (MIN_WIN_GIB_RATIO * GIB) // LBS
+        if ratio_basis == "total":
+            target_win_total = int(round(disk_usable_sec * frac_win))
+            target_win_sec = target_win_total - esp_sec - stage_sec
+        else:
+            avail_sec = u_total_sec - esp_sec - stage_sec
+            target_win_sec = int(round(avail_sec * frac_win))
+
+    need_sec = esp_sec + stage_sec + target_win_sec
+    if target_win_sec < min_win_sec:
+        raise ValueError(
+            f"Computed Windows partition ({target_win_sec * LBS / GIB:.1f} GiB) is below "
+            f"safe minimum {min_win_sec * LBS // GIB} GiB for this disk ({disk_usable_sec * LBS / GIB:.1f} GiB)."
+        )
+    if u_total_sec < need_sec + min_and_sec:
+        max_win_gib = (u_total_sec - esp_sec - stage_sec - min_and_sec) * LBS // GIB
+        raise ValueError(
+            f"Disk tail ({u_total_sec * LBS / GIB:.1f} GiB) cannot fit {target_win_sec * LBS / GIB:.1f} GiB Windows "
+            f"+ {stage_gib} GiB stage + {esp_mib} MiB ESP while preserving >= {min_and_sec * LBS // GIB} GiB HyperOS "
+            f"(max Windows size: ~{max_win_gib} GiB)."
+        )
+
+    # Align partition 29 end so partition 30 (winesp) begins on a 1 MiB (256-sector) boundary
+    new_u_last = ((last_usable - need_sec) // ALIGN_SECTORS) * ALIGN_SECTORS - 1
+    actual_u_sec = new_u_last - template.userdata_first_lba + 1
+    if actual_u_sec < min_and_sec:
+        new_u_last += ALIGN_SECTORS
+        actual_u_sec = new_u_last - template.userdata_first_lba + 1
+
+    esp_first = new_u_last + 1
+    esp_last = esp_first + esp_sec - 1
+
+    if stage_layout == "tail":
+        # part 30: winesp | part 31: win11 | part 32: winstage (tail, zero-copy reclaimable!)
+        esp_part, win_part, stage_part = 30, 31, 32
+        stage_last = last_usable
+        stage_first = ((last_usable - stage_sec + 1) // ALIGN_SECTORS) * ALIGN_SECTORS
+        win_first = esp_last + 1
+        win_last = stage_first - 1
+    else:
+        # part 30: winesp | part 31: winstage | part 32: win11 (legacy classic order)
+        esp_part, stage_part, win_part = 30, 31, 32
+        stage_first = esp_last + 1
+        stage_last = stage_first + stage_sec - 1
+        win_first = stage_last + 1
+        win_last = last_usable
+
+    win_sec_actual = win_last - win_first + 1
+    stage_sec_actual = stage_last - stage_first + 1
+    if win_sec_actual < min_win_sec:
+        raise ValueError(
+            f"Aligned Windows partition ({win_sec_actual * LBS / GIB:.1f} GiB) fell below minimum "
+            f"{min_win_sec * LBS // GIB} GiB."
+        )
+
+    hyper_total_sec = android_fixed_sec + actual_u_sec
+    win_total_sec = esp_sec + win_sec_actual + stage_sec_actual
+    assert hyper_total_sec + win_total_sec == disk_usable_sec
+
+    if win_gb is not None:
+        ratio_h_pct = hyper_total_sec * 100.0 / disk_usable_sec
+        ratio_w_pct = win_total_sec * 100.0 / disk_usable_sec
+
+    return PartitionPlan(
+        nominal_sku=nominal_sku_label(disk_usable_sec * LBS),
+        disk_usable_bytes=disk_usable_sec * LBS,
+        android_fixed_bytes=android_fixed_sec * LBS,
+        total_tail_bytes=total_tail_bytes,
+        ratio_hyper_pct=round(ratio_h_pct, 2),
+        ratio_win_pct=round(ratio_w_pct, 2),
+        ratio_basis=ratio_basis,
+        stage_layout=stage_layout,
+        esp_part=esp_part,
+        win_part=win_part,
+        stage_part=stage_part,
+        userdata_first=template.userdata_first_lba,
+        userdata_last=new_u_last,
+        userdata_bytes=actual_u_sec * LBS,
+        esp_first=esp_first,
+        esp_last=esp_last,
+        esp_bytes=esp_sec * LBS,
+        win_first=win_first,
+        win_last=win_last,
+        win_bytes=win_sec_actual * LBS,
+        stage_first=stage_first,
+        stage_last=stage_last,
+        stage_bytes=stage_sec_actual * LBS,
+        win_after_reclaim_bytes=(win_sec_actual + stage_sec_actual) * LBS if stage_layout == "tail" else win_sec_actual * LBS,
+        hyper_total_share_pct=round(hyper_total_sec * 100.0 / disk_usable_sec, 2),
+        win_total_share_pct=round(win_total_sec * 100.0 / disk_usable_sec, 2),
+        last_usable_lba=last_usable,
+        total_lba=total_lba,
+        base_gpt_source=template.source,
+    )
+
+
+def write_gpt_both0(template: BaseGptTemplate, plan: PartitionPlan, out_path: Path) -> bytes:
+    winesp_entry = ("winesp", ESP_TYPE_HEX, uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.winesp").bytes_le.hex(), plan.esp_first, plan.esp_last, 0)
+    winstage_entry = ("winstage", BASIC_TYPE_HEX, uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.winstage").bytes_le.hex(), plan.stage_first, plan.stage_last, 0)
+    win11_entry = ("win11", BASIC_TYPE_HEX, uuid.uuid5(uuid.NAMESPACE_DNS, "sheng.lun0.win11").bytes_le.hex(), plan.win_first, plan.win_last, 0)
+    userdata_entry = ("userdata", template.userdata_type_hex, template.userdata_unique_hex, plan.userdata_first, plan.userdata_last, template.userdata_attrs)
+
+    if plan.stage_layout == "tail":
+        tail_parts = [userdata_entry, winesp_entry, win11_entry, winstage_entry]
+    else:
+        tail_parts = [userdata_entry, winesp_entry, winstage_entry, win11_entry]
+
+    all_parts = list(template.parts_1_28) + tail_parts
     assert len(all_parts) == 32
 
     # Protective MBR (LBA 0)
     mbr = bytearray(LBS)
-    mbr[446:462] = struct.pack("<B3sB3sII", 0x00, b"\x00\x02\x00", 0xEE, b"\xFF\xFF\xFF", 1, min(total_lba - 1, 0xFFFFFFFF))
+    mbr[446:462] = struct.pack(
+        "<B3sB3sII", 0x00, b"\x00\x02\x00", 0xEE, b"\xFF\xFF\xFF", 1, min(plan.total_lba - 1, 0xFFFFFFFF)
+    )
     mbr[510:512] = b"\x55\xAA"
 
-    # Match official OS3.0.303.0 gpt_both0.bin: npe=32 (4096 bytes = 1 sector of entries,
-    # padded with 3 zero sectors to 4 sectors = 16384 bytes so gpt_both0.bin = 45056 bytes).
+    # Match official sheng gpt_both0.bin: npe=32 (4096 bytes = 1 sector of entries,
+    # padded with 3 zero sectors to 4 sectors = 16384 bytes -> total 11 sectors = 45056 bytes).
     num_ent = 32
     ent_sz = 128
     entries = bytearray(num_ent * ent_sz)
     for idx, (name, t_hex, u_hex, flba, llba, attrs) in enumerate(all_parts):
         o = idx * ent_sz
-        entries[o:o+16] = bytes.fromhex(t_hex)
-        entries[o+16:o+32] = bytes.fromhex(u_hex)
+        entries[o:o + 16] = bytes.fromhex(t_hex)
+        entries[o + 16:o + 32] = bytes.fromhex(u_hex)
         struct.pack_into("<QQQ", entries, o + 32, flba, llba, attrs)
         nb = name.encode("utf-16le")
-        entries[o+56:o+56+len(nb)] = nb
+        entries[o + 56:o + 56 + len(nb)] = nb
 
     ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
     entries_4sec = bytes(entries) + b"\x00" * (3 * LBS)
-    disk_guid = bytes.fromhex(OFFICIAL_DISK_GUID)
+    disk_guid = bytes.fromhex(template.disk_guid_hex)
 
     def make_hdr(my_lba: int, alt_lba: int, ent_lba: int) -> bytes:
         h = bytearray(LBS)
@@ -123,34 +442,110 @@ def build_gpt_both0(userdata_bytes: int, win_gb: int, out_path: Path) -> None:
             "<8sIIIIQQQQ16sQIII",
             h, 0,
             b"EFI PART", 0x00010000, 92, 0, 0,
-            my_lba, alt_lba, 6, last_usable,
+            my_lba, alt_lba, template.first_usable_lba, plan.last_usable_lba,
             disk_guid, ent_lba, num_ent, ent_sz, ent_crc,
         )
         struct.pack_into("<I", h, 16, zlib.crc32(h[0:92]) & 0xFFFFFFFF)
         return bytes(h)
 
-    pri_hdr = make_hdr(1, total_lba - 1, 2)
-    bak_hdr = make_hdr(total_lba - 1, 1, total_lba - 5)
+    pri_hdr = make_hdr(1, plan.total_lba - 1, 2)
+    bak_hdr = make_hdr(plan.total_lba - 1, 1, plan.total_lba - 5)
 
-    # gpt_both0.bin = Protective MBR (1) + Primary Header (1) + Primary Entries (4) + Backup Entries (4) + Backup Header (1) = 11 sectors = 45056 bytes
     blob = bytes(mbr) + pri_hdr + entries_4sec + entries_4sec + bak_hdr
     assert len(blob) == 11 * LBS == 45056
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(blob)
-    print(f"[OK] Generated {out_path} (45,056 bytes, 4K LBA, parts 1..28 preserved):")
-    print(f"  part29 userdata : {USERDATA_FIRST_LBA}..{new_u_last} ({(new_u_last - USERDATA_FIRST_LBA + 1) * LBS // (1024**3)} GiB)")
-    print(f"  part30 winesp   : {esp_first}..{esp_last} (300 MiB)")
-    print(f"  part31 winstage : {stage_first}..{stage_last} (9 GiB)")
-    print(f"  part32 win11    : {win_first}..{win_last} ({(win_last - win_first + 1) * LBS // (1024**3)} GiB)")
+    return blob
+
+
+def build_gpt_both0(
+    userdata_bytes: int,
+    win_gb: int | None = None,
+    out_path: Path | None = None,
+    *,
+    ratio: str | None = None,
+    ratio_basis: str = "total",
+    esp_mib: int = DEFAULT_ESP_MIB,
+    stage_gib: int = DEFAULT_STAGE_GIB,
+    stage_layout: str = "tail",
+    base_gpt: Path | None = None,
+    verify_sizes: str = "",
+) -> PartitionPlan:
+    template = load_base_gpt(base_gpt) if base_gpt else default_base_template()
+    verify_protected_sizes(template, verify_sizes)
+    plan = compute_partition_plan(
+        template,
+        userdata_bytes,
+        ratio=ratio,
+        ratio_basis=ratio_basis,
+        win_gb=win_gb,
+        esp_mib=esp_mib,
+        stage_gib=stage_gib,
+        stage_layout=stage_layout,
+    )
+    if out_path is not None:
+        write_gpt_both0(template, plan, out_path)
+    return plan
+
+
+def print_plan(plan: PartitionPlan, out_path: Path | None = None) -> None:
+    hdr = f"[OK] Generated {out_path} (45,056 bytes, 4K LBA, base={plan.base_gpt_source})" if out_path else "[PLAN] Adaptive Dual-Boot Partition Layout"
+    print(hdr)
+    print(f"  Detected LUN0   : {plan.disk_usable_bytes / GIB:.2f} GiB (SKU: {plan.nominal_sku})")
+    print(f"  Split Mode      : {plan.ratio_basis} | HyperOS {plan.hyper_total_share_pct:.1f}% : Windows {plan.win_total_share_pct:.1f}% | stage={plan.stage_layout}")
+    print(f"  part29 userdata : {plan.userdata_first}..{plan.userdata_last} ({plan.userdata_bytes / GIB:.2f} GiB) [HyperOS total w/ sys: {(plan.android_fixed_bytes + plan.userdata_bytes) / GIB:.2f} GiB]")
+    print(f"  part{plan.esp_part} winesp   : {plan.esp_first}..{plan.esp_last} ({plan.esp_bytes // MIB} MiB)")
+    if plan.stage_layout == "tail":
+        print(f"  part{plan.win_part} win11    : {plan.win_first}..{plan.win_last} ({plan.win_bytes / GIB:.2f} GiB; after stage reclaim: {plan.win_after_reclaim_bytes / GIB:.2f} GiB)")
+        print(f"  part{plan.stage_part} winstage : {plan.stage_first}..{plan.stage_last} ({plan.stage_bytes / GIB:.2f} GiB, tail reclaimable)")
+    else:
+        print(f"  part{plan.stage_part} winstage : {plan.stage_first}..{plan.stage_last} ({plan.stage_bytes / GIB:.2f} GiB)")
+        print(f"  part{plan.win_part} win11    : {plan.win_first}..{plan.win_last} ({plan.win_bytes / GIB:.2f} GiB)")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate Dual-Boot gpt_both0.bin for fastboot flash partition:0")
+    ap = argparse.ArgumentParser(description="Generate Adaptive Dual-Boot gpt_both0.bin for fastboot flash partition:0")
     ap.add_argument("--userdata-size", required=True, help="Hex or int bytes of current userdata partition (from fastboot getvar partition-size:userdata)")
-    ap.add_argument("--win-gb", type=int, default=64, help="Windows 11 partition size in GiB (default 64)")
-    ap.add_argument("--out", type=Path, required=True, help="Output gpt_both0.bin path")
+    ap.add_argument("--extra-sizes", default="", help="Optional comma-separated hex/int sizes of existing winesp,winstage,win11 to recover full tail on re-partition")
+    ap.add_argument("--ratio", default=None, help="HyperOS:Windows storage ratio (e.g. '50:50', '40:60', '30:70', or '60%%'). Default '50:50' unless --win-gb is set.")
+    ap.add_argument("--ratio-basis", choices=["total", "usable"], default="total", help="total=include fixed Android system & ESP/stage in ratio; usable=split allocatable remainder only")
+    ap.add_argument("--win-gb", type=int, default=None, help="Legacy fixed Windows partition size in GiB (mutually exclusive with --ratio)")
+    ap.add_argument("--esp-mib", type=int, default=DEFAULT_ESP_MIB, help=f"WINESP FAT32 size in MiB (min {MIN_ESP_MIB}, default {DEFAULT_ESP_MIB})")
+    ap.add_argument("--stage-gib", type=int, default=DEFAULT_STAGE_GIB, help=f"WINSTAGE size in GiB (default {DEFAULT_STAGE_GIB})")
+    ap.add_argument("--stage-layout", choices=["tail", "classic"], default="tail", help="tail=win11(31)+winstage(32) for zero-copy reclaim; classic=winstage(31)+win11(32)")
+    ap.add_argument("--base-gpt", type=Path, default=None, help="Optional live/ROM gpt_both0.bin to preserve exact Disk GUID and partitions 1..28 verbatim")
+    ap.add_argument("--verify-sizes", default="", help="Comma-separated name=bytes checks from fastboot getvar (e.g. super=0x2c0000000,rescue=0x8000000)")
+    ap.add_argument("--plan-only", action="store_true", help="Compute and display layout without writing gpt_both0.bin")
+    ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON output file for machine-readable partition plan")
+    ap.add_argument("--out", type=Path, default=None, help="Output gpt_both0.bin path (required unless --plan-only)")
     args = ap.parse_args()
-    u_bytes = int(args.userdata_size, 0)
-    build_gpt_both0(u_bytes, args.win_gb, args.out)
+
+    if not args.plan_only and args.out is None:
+        ap.error("--out is required unless --plan-only is specified")
+
+    total_tail = int(args.userdata_size, 0)
+    if args.extra_sizes.strip():
+        for tok in args.extra_sizes.split(","):
+            tok = tok.strip()
+            if tok:
+                total_tail += int(tok, 0)
+
+    plan = build_gpt_both0(
+        total_tail,
+        win_gb=args.win_gb,
+        out_path=None if args.plan_only else args.out,
+        ratio=args.ratio,
+        ratio_basis=args.ratio_basis,
+        esp_mib=args.esp_mib,
+        stage_gib=args.stage_gib,
+        stage_layout=args.stage_layout,
+        base_gpt=args.base_gpt,
+        verify_sizes=args.verify_sizes,
+    )
+    print_plan(plan, None if args.plan_only else args.out)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(asdict(plan), indent=2) + "\n", encoding="utf-8")
     return 0
 
 

@@ -1340,6 +1340,40 @@ try {
     Write-Warning "[WARN][FPC] fingerprint driver install failed (continuing): $($_.Exception.Message)"
 }
 
+# 5H. Deploy Windows -> HyperOS one-click desktop & Start Menu shortcuts (uses winesp:\sharky-boot.cfg once=hyperos)
+Write-Ckpt "STEP5H_HYPEROS_SWITCHER"
+try {
+    $switchBat = 'C:\WinSheng\tools\Switch-ToHyperOS.bat'
+    if (Test-Path -LiteralPath $switchBat) {
+        $wshSwitch = New-Object -ComObject WScript.Shell
+        $pubDesktop = 'C:\Users\Public\Desktop'
+        if (Test-Path -LiteralPath $pubDesktop) {
+            $deskLnk = $wshSwitch.CreateShortcut((Join-Path $pubDesktop 'Switch to HyperOS.lnk'))
+            $deskLnk.TargetPath = $switchBat
+            $deskLnk.WorkingDirectory = 'C:\WinSheng\tools'
+            $deskLnk.IconLocation = 'C:\Windows\System32\shell32.dll,238'
+            $deskLnk.Description = 'One-click reboot back to Xiaomi HyperOS (via sharky-boot.cfg)'
+            $deskLnk.Save()
+        }
+        $smSwitchDir = 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs'
+        if (Test-Path -LiteralPath $smSwitchDir) {
+            $smLnk = $wshSwitch.CreateShortcut((Join-Path $smSwitchDir 'Switch to HyperOS.lnk'))
+            $smLnk.TargetPath = $switchBat
+            $smLnk.WorkingDirectory = 'C:\WinSheng\tools'
+            $smLnk.IconLocation = 'C:\Windows\System32\shell32.dll,238'
+            $smLnk.Description = 'One-click reboot back to Xiaomi HyperOS (via sharky-boot.cfg)'
+            $smLnk.Save()
+        }
+        Write-Host "[BOOT] Installed 'Switch to HyperOS' desktop & Start Menu shortcuts -> $switchBat"
+        Write-Ckpt "STEP5H_HYPEROS_SWITCHER_OK"
+    } else {
+        Write-Ckpt "STEP5H_HYPEROS_SWITCHER_SKIP"
+    }
+} catch {
+    Write-Ckpt "STEP5H_HYPEROS_SWITCHER_ERR $($_.Exception.Message)"
+    Write-Warning "[WARN][BOOT] Could not create HyperOS switcher shortcut: $($_.Exception.Message)"
+}
+
 # 5. Collect full PnP, GPU, Audio, Input, and Perf telemetry
 Write-Ckpt "STEP6_TELEMETRY"
 Get-PnpDevice | Select-Object Status, Class, FriendlyName, InstanceId, Problem | Export-Csv "$LogDir\pnp_devices.csv" -NoTypeInformation
@@ -1363,6 +1397,65 @@ foreach ($lf in @(
 )) {
     $srcLog = Join-Path 'C:\Users\Public' $lf
     if (Test-Path $srcLog) { Copy-Item $srcLog (Join-Path $LogDir $lf) -Force -ErrorAction SilentlyContinue }
+}
+
+# 5I. Optional zero-copy reclaim of tail WINSTAGE (part 32) into C: (part 31) on fresh install
+$reclaimFlag = 'C:\WinSheng\reclaim_stage.flag'
+if (Test-Path -LiteralPath $reclaimFlag) {
+    Write-Ckpt "STEP8B_RECLAIM_STAGE"
+    try {
+        $bootDisk = Get-Disk -ErrorAction Stop | Where-Object { $_.IsBoot -or $_.IsSystem } | Select-Object -First 1
+        if (-not $bootDisk) { throw "Could not identify boot UFS disk." }
+        $pWin = Get-Partition -DiskNumber $bootDisk.Number -PartitionNumber 31 -ErrorAction Stop
+        $pStg = Get-Partition -DiskNumber $bootDisk.Number -PartitionNumber 32 -ErrorAction Stop
+        if ([string]$pWin.DriveLetter -ne 'C') {
+            throw "Partition 31 on Disk $($bootDisk.Number) is drive '$($pWin.DriveLetter)', expected 'C'."
+        }
+        $espGuid = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+        if ([string]$pStg.GptType -ieq $espGuid) {
+            throw "Refusing to reclaim Partition 32 because it is an EFI System Partition."
+        }
+        $gapBytes = [math]::Abs([int64]$pStg.Offset - ([int64]$pWin.Offset + [int64]$pWin.Size))
+        if ($gapBytes -gt 16777216) {
+            throw "Partition 32 is not immediately adjacent to Partition 31 (gap=$gapBytes bytes)."
+        }
+        if ($pStg.Size -lt 4294967296 -or $pStg.Size -gt 17179869184) {
+            throw "Partition 32 size ($($pStg.Size) bytes) outside expected 4..16 GiB WINSTAGE window."
+        }
+        $volStg = Get-Volume -Partition $pStg -ErrorAction SilentlyContinue
+        if ($volStg -and $volStg.FileSystem -and ($volStg.FileSystem -notmatch 'FAT') -and ($volStg.FileSystemLabel -ine 'WINSTAGE')) {
+            throw "Partition 32 filesystem '$($volStg.FileSystem)' / label '$($volStg.FileSystemLabel)' does not look like WINSTAGE."
+        }
+        if ($volStg -and $volStg.DriveLetter) {
+            $stgRoot = "$($volStg.DriveLetter):\"
+            foreach ($peLf in @('winsheng_pe_install.log', 'dism_apply.log')) {
+                $pePath = Join-Path $stgRoot $peLf
+                if (Test-Path -LiteralPath $pePath) {
+                    Copy-Item -LiteralPath $pePath -Destination (Join-Path $LogDir $peLf) -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $oldSizeGiB = [math]::Round($pWin.Size / 1GB, 2)
+        Remove-Partition -DiskNumber $bootDisk.Number -PartitionNumber 32 -Confirm:$false -ErrorAction Stop
+        Start-Sleep -Milliseconds 500
+        $supp = Get-PartitionSupportedSize -DiskNumber $bootDisk.Number -PartitionNumber 31 -ErrorAction Stop
+        Resize-Partition -DiskNumber $bootDisk.Number -PartitionNumber 31 -Size $supp.SizeMax -ErrorAction Stop
+        $pWinAfter = Get-Partition -DiskNumber $bootDisk.Number -PartitionNumber 31 -ErrorAction SilentlyContinue
+        $newSizeGiB = if ($pWinAfter) { [math]::Round($pWinAfter.Size / 1GB, 2) } else { $oldSizeGiB }
+        if (Test-Path 'C:\Windows\System32\WinShengGptFix.exe') {
+            & 'C:\Windows\System32\WinShengGptFix.exe'
+        } elseif (Test-Path 'C:\WinSheng\tools\WinShengGptFix.exe') {
+            & 'C:\WinSheng\tools\WinShengGptFix.exe'
+        }
+        Remove-Item -LiteralPath $reclaimFlag -Force -ErrorAction SilentlyContinue
+        Set-Content -LiteralPath (Join-Path $LogDir 'reclaim_stage_done.txt') -Value "Reclaimed part 32 into C: ($oldSizeGiB GiB -> $newSizeGiB GiB)" -Encoding UTF8
+        Write-Host "[DISK] Reclaimed tail WINSTAGE (part 32) into C: ($oldSizeGiB GiB -> $newSizeGiB GiB)."
+        Write-Ckpt "STEP8B_RECLAIM_STAGE_OK oldGiB=$oldSizeGiB newGiB=$newSizeGiB"
+    } catch {
+        Write-Ckpt "STEP8B_RECLAIM_STAGE_SKIP err=$($_.Exception.Message)"
+        Write-Warning "[WARN][DISK] Skipped tail WINSTAGE reclaim (partition untouched): $($_.Exception.Message)"
+        Remove-Item -LiteralPath $reclaimFlag -Force -ErrorAction SilentlyContinue
+    }
 }
 
 if ($script:PendingFileReboot) {

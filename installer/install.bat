@@ -20,6 +20,16 @@ set "DEFAULT_WIN11_ISO_NAME=Win11_ARM64_en-US.iso"
 set "ACTION="
 set "RAM_GB="
 set "MODE="
+set "RATIO="
+set "RATIO_BASIS=total"
+set "STAGE_LAYOUT=tail"
+set "RECLAIM_STAGE="
+set "BASE_GPT="
+set "ESP_MIB=512"
+set "BOOT_LANG=zh"
+set "BOOT_DEFAULT=Windows 11"
+set "BOOT_TIMEOUT=5"
+set "BOOT_TITLE="
 set "WIN_GB="
 set "REPARTITION="
 set "WIPE_USERDATA="
@@ -63,6 +73,66 @@ if /i "%~1"=="--ram" (
 )
 if /i "%~1"=="--mode" (
     set "MODE=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--ratio" (
+    set "RATIO=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--ratio-basis" (
+    set "RATIO_BASIS=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--stage-layout" (
+    set "STAGE_LAYOUT=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--reclaim-stage" (
+    set "RECLAIM_STAGE=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--esp-mib" (
+    set "ESP_MIB=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--base-gpt" (
+    set "BASE_GPT=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--boot-lang" (
+    set "BOOT_LANG=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--boot-default" (
+    set "BOOT_DEFAULT=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--boot-timeout" (
+    set "BOOT_TIMEOUT=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+if /i "%~1"=="--boot-title" (
+    set "BOOT_TITLE=%~2"
     shift
     shift
     goto :parse_args
@@ -157,9 +227,19 @@ echo   --release-dir ^<dir^>       Path to extracted SharkyWoA-sheng folder
 echo   --action install^|update-drivers
 echo                             Action: fresh install or update all drivers + UEFI ^(default: interactive prompt^)
 echo   --update-drivers          Shorthand for --action update-drivers ^(update all drivers + UEFI^)
-echo   --ram 8^|12^|16             Tablet RAM variant ^(selects UEFI memory map, default: interactive prompt^)
+echo   --ram auto^|8^|12^|16        UEFI RAM mode ^(default: auto - single universal image adapts 8/12/16/24 GB^)
 echo   --mode dual^|single        Layout mode ^(default: interactive prompt^)
-echo   --win-gb ^<GB^>             Windows partition size in GB for dual-boot fresh install ^(min 32, default 64^)
+echo   --ratio ^<H:W^|W%%^>          Adaptive dual-boot storage split ^(e.g. 50:50, 40:60, 30:70, or 60%%; default 50:50^)
+echo   --ratio-basis total^|usable  Ratio basis: total ^(default^) or usable
+echo   --win-gb ^<GB^>             Fixed Windows partition size in GB ^(overrides --ratio^)
+echo   --stage-layout tail^|classic  Dual-boot GPT order: tail ^(default, reclaimable^) or classic
+echo   --reclaim-stage yes^|no    Reclaim 9 GiB tail winstage into C: on first boot ^(default: yes for tail^)
+echo   --esp-mib ^<MiB^>           WINESP FAT32 size in MiB ^(min 300, default 512^)
+echo   --base-gpt ^<file^>         Optional LUN0 GPT dump from target tablet
+echo   --boot-lang zh^|en         Boot menu UI language ^(default: zh^)
+echo   --boot-default ^<val^>      Default OS: "Windows 11", "HyperOS", or "last"
+echo   --boot-timeout ^<sec^>      Boot menu countdown seconds ^(default: 5^)
+echo   --boot-title ^<text^>       Optional custom title string in boot menu
 echo   --repartition yes^|no      Resize userdata in dual-boot fresh install ^(default: yes^)
 echo   --wipe-userdata yes^|no    Erase Android userdata+metadata after shrinking GPT ^(default: no^)
 echo   --user ^<username^>         Windows local administrator username ^(default: sheng^)
@@ -319,23 +399,14 @@ if /i "%ACTION%"=="update-drivers" (
 
 if "%NON_INTERACTIVE%"=="0" (
     if not defined RAM_GB if not defined UEFI_IMG_OVERRIDE (
+        set "RAM_GB=auto"
         echo.
-        echo Select tablet RAM variant ^(UEFI Memory Map^):
-        echo   1^) 8GB RAM  ^(UEFI-sheng.img^)
-        echo   2^) 12GB RAM ^(UEFI-sheng-12gb.img^)
-        echo   3^) 16GB RAM ^(UEFI-sheng-16gb.img^)
-        set "RAM_CHOICE="
-        set /p "RAM_CHOICE=Enter choice [1/2/3] (default 1): "
-        call :resolve_ram_choice
-        if errorlevel 1 (
-            call :maybe_pause
-            exit /b 1
-        )
+        echo [OK] Universal Dynamic-RAM UEFI enabled ^(single image auto-adapts 8/12/16/24 GB RAM at boot^)
     )
 )
-if not defined RAM_GB set "RAM_GB=8"
-if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" if not "%RAM_GB%"=="16" (
-    echo [ERROR] Invalid --ram "%RAM_GB%". Expected "8", "12", or "16".
+if not defined RAM_GB set "RAM_GB=auto"
+if /i not "%RAM_GB%"=="auto" if not "%RAM_GB%"=="8" if not "%RAM_GB%"=="12" if not "%RAM_GB%"=="16" (
+    echo [ERROR] Invalid --ram "%RAM_GB%". Expected "auto", "8", "12", or "16".
     call :maybe_pause
     exit /b 1
 )
@@ -344,9 +415,17 @@ if defined UEFI_IMG_OVERRIDE (
     set "UEFI_IMG=%UEFI_IMG_OVERRIDE:"=%"
 ) else (
     if "%RAM_GB%"=="12" (
-        set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-12gb.img"
+        if exist "%REPO_ROOT%\dist\UEFI-sheng-12gb.img" (
+            set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-12gb.img"
+        ) else (
+            set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng.img"
+        )
     ) else if "%RAM_GB%"=="16" (
-        set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-16gb.img"
+        if exist "%REPO_ROOT%\dist\UEFI-sheng-16gb.img" (
+            set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng-16gb.img"
+        ) else (
+            set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng.img"
+        )
     ) else (
         set "UEFI_IMG=%REPO_ROOT%\dist\UEFI-sheng.img"
     )
@@ -354,9 +433,17 @@ if defined UEFI_IMG_OVERRIDE (
 for %%F in ("%UEFI_IMG%") do set "UEFI_BASENAME=%%~nxF"
 set "DUALBOOT_SHIM=%REPO_ROOT%\dist\BootShim.Dualboot.bin"
 if "%RAM_GB%"=="12" (
-    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
+    if exist "%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd" (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_12GB.fd"
+    ) else (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
+    )
 ) else if "%RAM_GB%"=="16" (
-    set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_16GB.fd"
+    if exist "%REPO_ROOT%\dist\SILICIUM_UEFI_16GB.fd" (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI_16GB.fd"
+    ) else (
+        set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
+    )
 ) else (
     set "UEFI_FD=%REPO_ROOT%\dist\SILICIUM_UEFI.fd"
 )
@@ -389,11 +476,29 @@ if /i not "%MODE%"=="dual" if /i not "%MODE%"=="single" (
     exit /b 1
 )
 
+if /i not "%STAGE_LAYOUT%"=="tail" if /i not "%STAGE_LAYOUT%"=="classic" (
+    echo [ERROR] Invalid --stage-layout "%STAGE_LAYOUT%". Expected "tail" or "classic".
+    call :maybe_pause
+    exit /b 1
+)
+if /i "%STAGE_LAYOUT%"=="tail" (set "STAGE_LAYOUT=tail") else (set "STAGE_LAYOUT=classic")
+if /i not "%RATIO_BASIS%"=="total" if /i not "%RATIO_BASIS%"=="usable" (
+    echo [ERROR] Invalid --ratio-basis "%RATIO_BASIS%". Expected "total" or "usable".
+    call :maybe_pause
+    exit /b 1
+)
+if /i "%RATIO_BASIS%"=="total" (set "RATIO_BASIS=total") else (set "RATIO_BASIS=usable")
+
 if /i "%MODE%"=="dual" (
     set "MODE=dual"
     set "ESP_PART=30"
-    set "STAGE_PART_NUM=31"
-    set "WIN_PART=32"
+    if "%STAGE_LAYOUT%"=="tail" (
+        set "WIN_PART=31"
+        set "STAGE_PART_NUM=32"
+    ) else (
+        set "STAGE_PART_NUM=31"
+        set "WIN_PART=32"
+    )
     set "STAGE_PART=winstage"
     set "ESP_NAME=winesp"
 ) else (
@@ -416,12 +521,25 @@ if "%MODE%"=="dual" if not defined REPARTITION (
         exit /b 1
     )
 )
-if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" if not defined WIN_GB (
-    set /p "WIN_GB=Enter Windows partition size in GB (min 32, default 64): "
+if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" if not defined RATIO if not defined WIN_GB (
+    echo.
+    echo Select HyperOS : Windows storage split ^(auto-adapts 256GB / 512GB / 1TB^):
+    echo   1^) 50:50 Equal Split    ^(Recommended - 512GB ~238 GiB each / 1TB ~471 GiB each^)
+    echo   2^) 40:60 Windows-heavy  ^(40%% HyperOS / 60%% Windows^)
+    echo   3^) 30:70 Windows-main   ^(30%% HyperOS / 70%% Windows^)
+    echo   4^) Custom ratio ^(e.g. 45:55^) or fixed Windows GB ^(e.g. 200^)
+    set "SPLIT_CHOICE="
+    set /p "SPLIT_CHOICE=Enter choice [1/2/3/4] (default 1): "
+    call :resolve_split_choice
+    if errorlevel 1 (
+        call :maybe_pause
+        exit /b 1
+    )
 )
 if "%MODE%"=="dual" if /i "%REPARTITION%"=="yes" if not defined WIPE_USERDATA (
+    echo   [NOTE] Shrinking HyperOS userdata requires wiping userdata + metadata to avoid F2FS/FBE errors.
     set "WIPE_IN="
-    set /p "WIPE_IN=Erase shrunk Android userdata + metadata? [y/N] (default N; enter Y if returning from single-boot): "
+    set /p "WIPE_IN=Erase shrunk Android userdata + metadata? [Y/n] (default Y): "
     call :resolve_wipe_choice
     if errorlevel 1 (
         call :maybe_pause
@@ -509,19 +627,31 @@ if "%FLASH_UEFI%"=="dualboot" (
 )
 if /i "%WIPE_USERDATA%"=="yes" (set "WIPE_USERDATA=yes") else (set "WIPE_USERDATA=no")
 
-if not defined WIN_GB set "WIN_GB=64"
+if not defined RECLAIM_STAGE (
+    if "%ACTION%"=="install" if "%MODE%"=="dual" if "%STAGE_LAYOUT%"=="tail" (
+        set "RECLAIM_STAGE=yes"
+    ) else (
+        set "RECLAIM_STAGE=no"
+    )
+)
+if /i "%RECLAIM_STAGE%"=="yes" (set "RECLAIM_STAGE=yes") else (set "RECLAIM_STAGE=no")
+if not defined RATIO if not defined WIN_GB set "RATIO=50:50"
+set "WIN_GB_ARG=64"
+if defined WIN_GB set "WIN_GB_ARG=%WIN_GB%"
 if not defined WIN_USER set "WIN_USER=sheng"
 
-call :validate_uint "%WIN_GB%"
-if errorlevel 1 (
-    echo [ERROR] Invalid Windows partition size: "%WIN_GB%". Must be an integer ^>= 32.
-    call :maybe_pause
-    exit /b 1
-)
-if "%ACTION%"=="install" if "%MODE%"=="dual" if %WIN_GB% LSS 32 (
-    echo [ERROR] Windows partition size must be at least 32 GB ^(got %WIN_GB% GB^).
-    call :maybe_pause
-    exit /b 1
+if defined WIN_GB (
+    call :validate_uint "%WIN_GB%"
+    if errorlevel 1 (
+        echo [ERROR] Invalid Windows partition size: "%WIN_GB%". Must be an integer ^>= 32.
+        call :maybe_pause
+        exit /b 1
+    )
+    if "%ACTION%"=="install" if "%MODE%"=="dual" if %WIN_GB% LSS 32 (
+        echo [ERROR] Windows partition size must be at least 32 GB ^(got %WIN_GB% GB^).
+        call :maybe_pause
+        exit /b 1
+    )
 )
 
 if defined WIM_INDEX (
@@ -608,7 +738,13 @@ if "%ACTION%"=="install" goto :summary_install
 echo   Data Safety : Existing Windows partition ^& Android userdata will NOT be formatted
 goto :summary_iso
 :summary_install
-if "%MODE%"=="dual" echo   Repartition : %REPARTITION% ^(Windows = %WIN_GB% GB, ESP = 300 MiB, WipeUserdata = %WIPE_USERDATA%^)
+if "%MODE%"=="dual" (
+    if defined WIN_GB (
+        echo   Repartition : %REPARTITION% ^(Fixed Windows = %WIN_GB% GiB, ESP = %ESP_MIB% MiB, Layout = %STAGE_LAYOUT%, Reclaim = %RECLAIM_STAGE%, WipeUserdata = %WIPE_USERDATA%^)
+    ) else (
+        echo   Repartition : %REPARTITION% ^(Adaptive Ratio = %RATIO% [basis=%RATIO_BASIS%], ESP = %ESP_MIB% MiB, Layout = %STAGE_LAYOUT%, Reclaim = %RECLAIM_STAGE%, WipeUserdata = %WIPE_USERDATA%^)
+    )
+)
 echo   Username    : "%WIN_USER%"
 if defined WIN_PASS echo   Password    : ********
 if not defined WIN_PASS echo   Password    : ^<empty / auto-logon^>
@@ -678,10 +814,12 @@ goto :run_gen_payload
 if exist "%UEFI_IMG%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%""
 if exist "%UEFI_IMG%" if exist "%DUALBOOT_SHIM%" if exist "%UEFI_FD%" set "GEN_DUALBOOT_ARGS=--flash-uefi auto --uefi-img "%UEFI_IMG%" --dualboot-shim "%DUALBOOT_SHIM%" --uefi-fd "%UEFI_FD%""
 :run_gen_payload
+set "GEN_BOOT_ARGS=--stage-layout %STAGE_LAYOUT% --reclaim-stage %RECLAIM_STAGE% --boot-lang %BOOT_LANG% --boot-default "%BOOT_DEFAULT%" --boot-timeout %BOOT_TIMEOUT%"
+if defined BOOT_TITLE set "GEN_BOOT_ARGS=%GEN_BOOT_ARGS% --boot-title "%BOOT_TITLE%""
 if "%HAS_PAYLOAD_ACTION%"=="1" (
-    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% %GEN_DUALBOOT_ARGS% --out "%PAYLOAD_DIR%" --skip-iso
+    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --action "%ACTION%" --mode "%MODE%" --win-gb %WIN_GB_ARG% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% %GEN_NONINT_ARG% %GEN_DUALBOOT_ARGS% %GEN_BOOT_ARGS% --out "%PAYLOAD_DIR%" --skip-iso
 ) else (
-    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --mode "%MODE%" --win-gb %WIN_GB% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% --out "%PAYLOAD_DIR%" --skip-iso
+    "%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\generate_payload.py" --mode "%MODE%" --win-gb %WIN_GB_ARG% --esp-part %ESP_PART% --stage-part %STAGE_PART_NUM% --win-part %WIN_PART% --username "%WIN_USER%" --password "%WIN_PASS%" --index %EFFECTIVE_INDEX% --out "%PAYLOAD_DIR%" --skip-iso
 )
 if errorlevel 1 (
     echo [ERROR] Payload generation failed!
@@ -1104,8 +1242,38 @@ if /i "%REPART_IN%"=="no" (
 echo [ERROR] Invalid choice "%REPART_IN%". Enter Y or N.
 exit /b 1
 
+:resolve_split_choice
+if not defined SPLIT_CHOICE set "SPLIT_CHOICE=1"
+if "%SPLIT_CHOICE%"=="1" (
+    set "RATIO=50:50"
+    exit /b 0
+)
+if "%SPLIT_CHOICE%"=="2" (
+    set "RATIO=40:60"
+    exit /b 0
+)
+if "%SPLIT_CHOICE%"=="3" (
+    set "RATIO=30:70"
+    exit /b 0
+)
+if "%SPLIT_CHOICE%"=="4" (
+    set "CUSTOM_SPLIT="
+    set /p "CUSTOM_SPLIT=Enter ratio (e.g. 45:55 or 60%%) or fixed Windows GB (e.g. 200): "
+    if not defined CUSTOM_SPLIT set "CUSTOM_SPLIT=50:50"
+    echo %CUSTOM_SPLIT%| findstr ": %%" >nul 2>&1
+    if not errorlevel 1 (
+        set "RATIO=%CUSTOM_SPLIT%"
+    ) else (
+        set "WIN_GB=%CUSTOM_SPLIT:GB=%"
+        set "WIN_GB=%WIN_GB:gb=%"
+    )
+    exit /b 0
+)
+echo [ERROR] Invalid choice "%SPLIT_CHOICE%". Enter 1, 2, 3, or 4.
+exit /b 1
+
 :resolve_wipe_choice
-if not defined WIPE_IN set "WIPE_IN=N"
+if not defined WIPE_IN set "WIPE_IN=Y"
 if /i "%WIPE_IN%"=="y" (
     set "WIPE_USERDATA=yes"
     exit /b 0
@@ -1189,12 +1357,41 @@ echo [OK] Detected userdata size: %UDATA_SZ%
 exit /b 0
 
 :run_dual_gpt
-"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\gen_dual_gpt.py" --userdata-size %UDATA_SZ% --win-gb %WIN_GB% --out "%WORK_DIR%\gpt_both0_dual.bin"
-if errorlevel 1 (
-    echo [ERROR] Dual-Boot GPT generation failed!
-    exit /b 1
+setlocal EnableDelayedExpansion
+set "EXTRA_SIZES="
+for %%P in (winesp winstage win11) do (
+    for /f "tokens=3 delims=:" %%A in ('fastboot -s "%SERIAL%" getvar partition-size:%%P 2^>^&1 ^| findstr /i /c:"partition-size:%%P:"') do (
+        for /f "tokens=1" %%B in ("%%A") do if not "%%B"=="0x0" if not "%%B"=="0" (
+            if defined EXTRA_SIZES (set "EXTRA_SIZES=!EXTRA_SIZES!,%%B") else (set "EXTRA_SIZES=%%B")
+        )
+    )
 )
-exit /b 0
+set "VERIFY_SIZES="
+for %%P in (super rescue metadata devinfo misc) do (
+    for /f "tokens=3 delims=:" %%A in ('fastboot -s "%SERIAL%" getvar partition-size:%%P 2^>^&1 ^| findstr /i /c:"partition-size:%%P:"') do (
+        for /f "tokens=1" %%B in ("%%A") do if not "%%B"=="0x0" if not "%%B"=="0" (
+            if defined VERIFY_SIZES (set "VERIFY_SIZES=!VERIFY_SIZES!,%%P=%%B") else (set "VERIFY_SIZES=%%P=%%B")
+        )
+    )
+)
+set "GPT_EXTRA_ARGS=--esp-mib %ESP_MIB% --stage-layout %STAGE_LAYOUT%"
+if defined WIN_GB (
+    set "GPT_EXTRA_ARGS=!GPT_EXTRA_ARGS! --win-gb %WIN_GB%"
+) else (
+    set "GPT_EXTRA_ARGS=!GPT_EXTRA_ARGS! --ratio %RATIO% --ratio-basis %RATIO_BASIS%"
+)
+if defined BASE_GPT set "GPT_EXTRA_ARGS=!GPT_EXTRA_ARGS! --base-gpt "%BASE_GPT%""
+set "EXTRA_ARG="
+set "VERIFY_ARG="
+if defined EXTRA_SIZES (
+    set "EXTRA_ARG=--extra-sizes !EXTRA_SIZES!"
+    echo [INFO] Detected existing dual-boot tail partitions; recovering full tail pool ^(!EXTRA_SIZES!^)
+)
+if defined VERIFY_SIZES set "VERIFY_ARG=--verify-sizes !VERIFY_SIZES!"
+"%PYTHON_EXE%" %PYTHON_ARG% "%INSTALLER_DIR%\gen_dual_gpt.py" --userdata-size %UDATA_SZ% !GPT_EXTRA_ARGS! !EXTRA_ARG! !VERIFY_ARG! --out "%WORK_DIR%\gpt_both0_dual.bin"
+set "GPT_RC=!ERRORLEVEL!"
+if not "!GPT_RC!"=="0" echo [ERROR] Dual-Boot GPT generation failed!
+endlocal & exit /b %GPT_RC%
 
 :flash_inactive_uefi_slot
 set "RAW_SLOT="

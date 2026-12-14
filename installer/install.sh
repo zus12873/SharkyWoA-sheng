@@ -22,6 +22,16 @@ DEFAULT_WIN11_ISO_NAME="Win11_ARM64_en-US.iso"
 ACTION=""
 RAM_GB=""
 MODE=""
+RATIO=""
+RATIO_BASIS="total"
+STAGE_LAYOUT="tail"
+RECLAIM_STAGE=""
+BASE_GPT=""
+ESP_MIB="512"
+BOOT_LANG="zh"
+BOOT_DEFAULT="Windows 11"
+BOOT_TIMEOUT="5"
+BOOT_TITLE=""
 WIN_GB=""
 REPARTITION=""
 WIPE_USERDATA=""
@@ -41,23 +51,35 @@ Usage: ./install.sh [options]
   --action install|update-drivers
                             Action: fresh install or update all drivers + UEFI (default: interactive prompt)
   --update-drivers          Shorthand for --action update-drivers (update all drivers + UEFI)
-  --ram 8|12|16             Tablet RAM variant (selects UEFI memory map, default: interactive prompt)
+  --ram auto|8|12|16        UEFI RAM mode (default: auto — single universal image auto-adapts 8/12/16/24 GB)
   --mode dual|single        Layout mode (default: interactive prompt)
-  --win-gb <GB>             Windows partition size in GB for dual-boot fresh install (default: 64)
+  --ratio <H:W|W%>          Adaptive dual-boot storage split (e.g. 50:50, 40:60, 30:70, or 60% for Windows; default: 50:50)
+  --ratio-basis total|usable
+                            Storage ratio basis: total (counts Android sys on HyperOS side, default) or usable (tail only)
+  --win-gb <GB>             Fixed Windows partition size in GB (overrides --ratio when explicitly passed)
+  --stage-layout tail|classic
+                            Dual-boot GPT order: tail (30=winesp,31=win11,32=winstage; reclaimable, default) or classic
+  --reclaim-stage yes|no    Auto-reclaim 9 GiB tail winstage into C: on first Windows boot (default: yes for tail)
+  --esp-mib <MiB>           WINESP FAT32 partition size in MiB (min 300, default: 512)
+  --base-gpt <file>         Optional LUN0 GPT dump from target tablet (preserves exact Disk GUID & parts 1..28)
+  --boot-lang zh|en         Sharky Boot Menu UI language (default: zh)
+  --boot-default <val>      Default OS in boot menu: 'Windows 11', 'HyperOS', or 'last' (default: 'Windows 11')
+  --boot-timeout <sec>      Boot menu countdown seconds (0..60, default: 5)
+  --boot-title <text>       Optional custom title string in boot menu header
   --repartition yes|no      Resize userdata in dual-boot fresh install (default: yes)
-  --wipe-userdata yes|no    Erase Android userdata+metadata after shrinking GPT (default: no)
+  --wipe-userdata yes|no    Erase Android userdata+metadata after shrinking GPT (recommended yes when shrinking userdata)
   --user <username>         Windows local administrator username (default: sheng)
   --pass <password>         Windows password (empty allowed for auto-logon)
   --iso <path/to/win11.iso> Path to local Windows 11 ARM64 ISO (if omitted, can auto-download en-US from Microsoft CDN)
   --download-iso            Automatically download official en-US Windows 11 ARM64 ISO from Microsoft CDN
   --index <N>               WIM edition index for fresh install (default: auto-detect Pro / IoT Enterprise LTSC from ISO)
-  --uefi <path/to/uefi.img> Override UEFI image (default: selected dist/UEFI-sheng image)
+  --uefi <path/to/uefi.img> Override UEFI image (default: universal dist/UEFI-sheng.img)
   --flash-uefi dualboot|auto|legacy-slot|no
                             UEFI flash mode:
                               dualboot    = (recommended permanent install; alias: yes) Single-slot Multi-OS Sharky Boot Menu (patches active HyperOS boot_<slot> in-place inside WinPE, preserving stock HyperOS kernel & returning to Sharky Boot Menu on every reboot!)
                               auto        = (default for update-drivers) Auto-detect & update existing Single-slot Dualboot or legacy UEFI slot in-place inside WinPE (NEVER overwrites stock HyperOS)
                               legacy-slot = Legacy 2-slot mode: flash UEFI to inactive boot slot & switch active
-                              no          = (default for install) Temporary fastboot boot only (does not modify boot_a/boot_b)
+                              no          = Temporary fastboot boot only (does not modify boot_a/boot_b)
   --non-interactive         Do not prompt (use CLI flags / defaults)
   --dry-run                 Generate payload only, do not touch tablet
 EOF
@@ -70,6 +92,16 @@ while [[ $# -gt 0 ]]; do
     --update-drivers) ACTION="update-drivers"; shift ;;
     --ram) RAM_GB="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --ratio) RATIO="$2"; shift 2 ;;
+    --ratio-basis) RATIO_BASIS="$2"; shift 2 ;;
+    --stage-layout) STAGE_LAYOUT="$2"; shift 2 ;;
+    --reclaim-stage) RECLAIM_STAGE="$2"; shift 2 ;;
+    --esp-mib) ESP_MIB="$2"; shift 2 ;;
+    --base-gpt) BASE_GPT="$2"; shift 2 ;;
+    --boot-lang) BOOT_LANG="$2"; shift 2 ;;
+    --boot-default) BOOT_DEFAULT="$2"; shift 2 ;;
+    --boot-timeout) BOOT_TIMEOUT="$2"; shift 2 ;;
+    --boot-title) BOOT_TITLE="$2"; shift 2 ;;
     --win-gb) WIN_GB="$2"; shift 2 ;;
     --repartition) REPARTITION="$2"; shift 2 ;;
     --wipe-userdata) WIPE_USERDATA="$2"; shift 2 ;;
@@ -269,18 +301,9 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
   fi
 
   if [[ -z "$RAM_GB" && -z "$UEFI_IMG" ]]; then
+    RAM_GB="auto"
     echo ""
-    echo "Select tablet RAM variant / 请选择平板内存版本 (UEFI Memory Map):"
-    echo "  1) 8GB RAM  (UEFI-sheng.img)"
-    echo "  2) 12GB RAM (UEFI-sheng-12gb.img)"
-    echo "  3) 16GB RAM (UEFI-sheng-16gb.img)"
-    read -rp "Enter choice [1/2/3] (default 1): " ram_choice
-    case "${ram_choice:-1}" in
-      1) RAM_GB="8" ;;
-      2) RAM_GB="12" ;;
-      3) RAM_GB="16" ;;
-      *) echo "[ERROR] Invalid choice"; exit 1 ;;
-    esac
+    echo "[OK] Universal Dynamic-RAM UEFI enabled / 已启用自适应通用 UEFI (单镜像自动识别 8/12/16/24 GB 内存)"
   fi
 
   if [[ -z "$MODE" ]]; then
@@ -308,13 +331,35 @@ if [[ "$NON_INTERACTIVE" == "0" ]]; then
         read -rp "Repartition / shrink userdata for Windows? [Y/n] (default Y): " rp
         [[ "${rp:-Y}" =~ ^[Nn]$ ]] && REPARTITION="no" || REPARTITION="yes"
       fi
-      if [[ "$REPARTITION" == "yes" && -z "$WIN_GB" ]]; then
-        read -rp "Enter Windows partition size in GB (min 32, default 64): " WIN_GB
-        WIN_GB="${WIN_GB:-64}"
+      if [[ "$REPARTITION" == "yes" && -z "$RATIO" && -z "$WIN_GB" ]]; then
+        echo ""
+        echo "Select HyperOS : Windows storage split / 请选择双系统总存储空间分配比例 (自适应 256GB / 512GB / 1TB):"
+        echo "  1) 50:50 均分总空间 (推荐 — 512GB 约各 238 GiB / 1TB 约各 471 GiB)"
+        echo "  2) 40:60 偏重 Windows (40% 澎湃OS / 60% Windows)"
+        echo "  3) 30:70 Windows 主力 (30% 澎湃OS / 70% Windows)"
+        echo "  4) 自定义比例 (如 45:55) 或固定 Windows GB 数 (如 200GB)"
+        read -rp "Enter choice [1/2/3/4] (default 1): " split_choice
+        case "${split_choice:-1}" in
+          1) RATIO="50:50" ;;
+          2) RATIO="40:60" ;;
+          3) RATIO="30:70" ;;
+          4)
+            read -rp "Enter ratio (e.g. 45:55 or 60%) or fixed Windows GB (e.g. 200): " custom_split
+            custom_split="${custom_split:-50:50}"
+            if [[ "$custom_split" == *:* || "$custom_split" == *% ]]; then
+              RATIO="$custom_split"
+            else
+              WIN_GB="${custom_split%GB}"
+              WIN_GB="${WIN_GB%gb}"
+            fi
+            ;;
+          *) echo "[ERROR] Invalid choice"; exit 1 ;;
+        esac
       fi
       if [[ "$REPARTITION" == "yes" && -z "$WIPE_USERDATA" ]]; then
-        read -rp "Erase shrunk Android userdata + metadata? / 是否同步清空缩容后的安卓 userdata+metadata? [y/N] (default N, 单系统切回双系统请选 y): " wu
-        [[ "${wu:-N}" =~ ^[Yy]$ ]] && WIPE_USERDATA="yes" || WIPE_USERDATA="no"
+        echo "  [NOTE] 缩容 HyperOS userdata 分区后，建议清空 userdata + metadata 以避免 F2FS/FBE 校验报错。"
+        read -rp "Erase shrunk Android userdata + metadata? / 是否清空缩容后的安卓 userdata+metadata? [Y/n] (default Y): " wu
+        [[ "${wu:-Y}" =~ ^[Nn]$ ]] && WIPE_USERDATA="no" || WIPE_USERDATA="yes"
       fi
     fi
 
@@ -403,41 +448,77 @@ if [[ "$ACTION" != "install" && "$ACTION" != "update-drivers" ]]; then
   echo "[ERROR] Invalid --action '$ACTION' (expected 'install' or 'update-drivers')."
   exit 1
 fi
-RAM_GB="${RAM_GB:-8}"
-if [[ "$RAM_GB" != "8" && "$RAM_GB" != "12" && "$RAM_GB" != "16" ]]; then
-  echo "[ERROR] Invalid --ram '$RAM_GB' (expected '8', '12', or '16')."
+RAM_GB="${RAM_GB:-auto}"
+if [[ "$RAM_GB" != "auto" && "$RAM_GB" != "8" && "$RAM_GB" != "12" && "$RAM_GB" != "16" ]]; then
+  echo "[ERROR] Invalid --ram '$RAM_GB' (expected 'auto', '8', '12', or '16')."
   exit 1
 fi
 if [[ -z "$UEFI_IMG" ]]; then
-  if [[ "$RAM_GB" == "12" ]]; then
+  if [[ "$RAM_GB" == "12" && -f "$REPO_ROOT/dist/UEFI-sheng-12gb.img" ]]; then
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng-12gb.img"
-  elif [[ "$RAM_GB" == "16" ]]; then
+  elif [[ "$RAM_GB" == "16" && -f "$REPO_ROOT/dist/UEFI-sheng-16gb.img" ]]; then
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng-16gb.img"
   else
     UEFI_IMG="$REPO_ROOT/dist/UEFI-sheng.img"
   fi
 fi
 DUALBOOT_SHIM="$REPO_ROOT/dist/BootShim.Dualboot.bin"
-if [[ "$RAM_GB" == "12" ]]; then
+if [[ "$RAM_GB" == "12" && -f "$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd" ]]; then
   UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_12GB.fd"
-elif [[ "$RAM_GB" == "16" ]]; then
+elif [[ "$RAM_GB" == "16" && -f "$REPO_ROOT/dist/SILICIUM_UEFI_16GB.fd" ]]; then
   UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI_16GB.fd"
 else
   UEFI_FD="$REPO_ROOT/dist/SILICIUM_UEFI.fd"
 fi
 MODE="${MODE:-dual}"
+if [[ "$STAGE_LAYOUT" != "tail" && "$STAGE_LAYOUT" != "classic" ]]; then
+  echo "[ERROR] Invalid --stage-layout '$STAGE_LAYOUT' (expected 'tail' or 'classic')."
+  exit 1
+fi
+if [[ "$RATIO_BASIS" != "total" && "$RATIO_BASIS" != "usable" ]]; then
+  echo "[ERROR] Invalid --ratio-basis '$RATIO_BASIS' (expected 'total' or 'usable')."
+  exit 1
+fi
 if [[ "$ACTION" == "update-drivers" ]]; then
   REPARTITION="no"
 else
   REPARTITION="${REPARTITION:-yes}"
+fi
+if [[ -z "$RECLAIM_STAGE" ]]; then
+  if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$STAGE_LAYOUT" == "tail" ]]; then
+    RECLAIM_STAGE="yes"
+  else
+    RECLAIM_STAGE="no"
+  fi
+fi
+if [[ "$RECLAIM_STAGE" != "yes" && "$RECLAIM_STAGE" != "no" ]]; then
+  echo "[ERROR] Invalid --reclaim-stage '$RECLAIM_STAGE' (expected 'yes' or 'no')."
+  exit 1
 fi
 WIPE_USERDATA="${WIPE_USERDATA:-no}"
 if [[ "$WIPE_USERDATA" != "yes" && "$WIPE_USERDATA" != "no" ]]; then
   echo "[ERROR] Invalid --wipe-userdata '$WIPE_USERDATA' (expected 'yes' or 'no')."
   exit 1
 fi
-WIN_GB="${WIN_GB:-64}"
+if [[ -z "$RATIO" && -z "$WIN_GB" ]]; then
+  RATIO="50:50"
+fi
+WIN_GB_ARG="${WIN_GB:-64}"
 WIN_USER="${WIN_USER:-sheng}"
+if [[ "$MODE" == "dual" ]]; then
+  ESP_PART=30
+  if [[ "$STAGE_LAYOUT" == "tail" ]]; then
+    WIN_PART=31
+    STAGE_PART_NUM=32
+  else
+    STAGE_PART_NUM=31
+    WIN_PART=32
+  fi
+else
+  ESP_PART=27
+  STAGE_PART_NUM=28
+  WIN_PART=29
+fi
 if [[ "$ACTION" == "update-drivers" ]]; then
   FLASH_UEFI="${FLASH_UEFI:-auto}"
 else
@@ -460,7 +541,7 @@ if [[ "$FLASH_UEFI" == "dualboot" ]]; then
   fi
 fi
 
-if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$WIN_GB" -lt 32 ]]; then
+if [[ "$ACTION" == "install" && "$MODE" == "dual" && -n "$WIN_GB" && "$WIN_GB" -lt 32 ]]; then
   echo "[ERROR] Windows partition size must be at least 32 GB (got ${WIN_GB} GB)."
   exit 1
 fi
@@ -477,11 +558,18 @@ fi
 echo ""
 echo "Configuration Summary:"
 echo "  Action      : $([[ "$ACTION" == "update-drivers" ]] && echo 'update-drivers (Update All Drivers + UEFI)' || echo "$ACTION")"
-echo "  RAM / UEFI  : ${RAM_GB}GB ($(basename "$UEFI_IMG"))"
+echo "  RAM / UEFI  : $([[ "$RAM_GB" == "auto" ]] && echo "auto 8/12/16/24 GB ($(basename "$UEFI_IMG"))" || echo "${RAM_GB}GB ($(basename "$UEFI_IMG"))")"
 echo "  UEFI Flash  : $UEFI_FLASH_DESC"
-echo "  Mode        : $MODE"
+echo "  Mode        : $MODE (layout=$STAGE_LAYOUT, ESP=p$ESP_PART, WIN=p$WIN_PART, STAGE=p$STAGE_PART_NUM, reclaim=$RECLAIM_STAGE)"
+echo "  Boot Menu   : lang=$BOOT_LANG, default='$BOOT_DEFAULT', timeout=${BOOT_TIMEOUT}s"
 if [[ "$ACTION" == "install" ]]; then
-  [[ "$MODE" == "dual" ]] && echo "  Repartition : $REPARTITION (Windows = ${WIN_GB} GB, ESP = 300 MiB, WipeUserdata = $WIPE_USERDATA)"
+  if [[ "$MODE" == "dual" ]]; then
+    if [[ -n "$WIN_GB" ]]; then
+      echo "  Repartition : $REPARTITION (Fixed Windows = ${WIN_GB} GiB, ESP = ${ESP_MIB} MiB, WipeUserdata = $WIPE_USERDATA)"
+    else
+      echo "  Repartition : $REPARTITION (Adaptive Ratio = ${RATIO} [basis=${RATIO_BASIS}], ESP = ${ESP_MIB} MiB, WipeUserdata = $WIPE_USERDATA)"
+    fi
+  fi
   echo "  Username    : $WIN_USER"
   echo "  Password    : $([[ -z "$WIN_PASS" ]] && echo '<empty / auto-logon>' || echo '********')"
   echo "  WIM Index   : $([[ "$WIM_INDEX" == "0" ]] && echo '<auto-detect Pro / IoT Enterprise LTSC from ISO>' || echo "$WIM_INDEX")"
@@ -497,13 +585,24 @@ GEN_ARGS=(
   "$INSTALLER_DIR/generate_payload.py"
   --action "$ACTION"
   --mode "$MODE"
-  --win-gb "$WIN_GB"
+  --win-gb "$WIN_GB_ARG"
+  --stage-layout "$STAGE_LAYOUT"
+  --reclaim-stage "$RECLAIM_STAGE"
+  --esp-part "$ESP_PART"
+  --stage-part "$STAGE_PART_NUM"
+  --win-part "$WIN_PART"
+  --boot-lang "$BOOT_LANG"
+  --boot-default "$BOOT_DEFAULT"
+  --boot-timeout "$BOOT_TIMEOUT"
   --username "$WIN_USER"
   --password "$WIN_PASS"
   --index "$WIM_INDEX"
   --flash-uefi "$FLASH_UEFI"
   --out "$WORK_DIR/payload"
 )
+if [[ -n "$BOOT_TITLE" ]]; then
+  GEN_ARGS+=(--boot-title "$BOOT_TITLE")
+fi
 if [[ "$NON_INTERACTIVE" == "1" ]]; then
   GEN_ARGS+=(--non-interactive)
 fi
@@ -544,15 +643,65 @@ if [[ ! -f "$UEFI_IMG" ]]; then
   exit 1
 fi
 
+fb_get_part_size() {
+  local p="$1"
+  fastboot -s "$SERIAL" getvar "partition-size:${p}" 2>&1 \
+    | awk -F: -v name="partition-size:${p}" 'index($0, name) { gsub(/^[ \t]+|[ \t\r]+$/, "", $3); print $3; exit }'
+}
+
+FB_PROD="$(fastboot -s "$SERIAL" getvar product 2>&1 | awk -F: '/product:/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2; exit}')"
+if [[ "$FB_PROD" != "sheng" ]]; then
+  echo "[ERROR] Refusing to flash! Device '$SERIAL' reported product='$FB_PROD', expected 'sheng'."
+  exit 1
+fi
+
 if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]]; then
-  echo "[STEP 2/4] Updating LUN 0 Dual-Boot GPT via native Fastboot (0.25s, HyperOS 1/2/3/4 compatible)..."
+  echo "[STEP 2/4] Updating LUN 0 Adaptive Dual-Boot GPT via native Fastboot (HyperOS 1/2/3/4 compatible)..."
   echo "  Protected partitions 1..28 (xbl/abl/persist/modemst/super) will NEVER be touched."
-  UDATA_SZ="$(fastboot -s "$SERIAL" getvar partition-size:userdata 2>&1 | awk -F: '/partition-size:userdata/{gsub(/^[ \t]+|[ \t\r]+$/, "", $3); print $3; exit}')"
+  UDATA_SZ="$(fb_get_part_size userdata)"
   if [[ -z "$UDATA_SZ" ]]; then
     echo "[ERROR] Could not read partition-size:userdata from fastboot!"
     exit 1
   fi
-  python3 "$INSTALLER_DIR/gen_dual_gpt.py" --userdata-size "$UDATA_SZ" --win-gb "$WIN_GB" --out "$WORK_DIR/gpt_both0_dual.bin"
+  EXTRA_LIST=()
+  for p in winesp winstage win11; do
+    psz="$(fb_get_part_size "$p")"
+    if [[ -n "$psz" && "$psz" != "0x0" && "$psz" != "0" ]]; then
+      EXTRA_LIST+=("$psz")
+    fi
+  done
+  VERIFY_LIST=()
+  for p in super rescue metadata devinfo misc; do
+    psz="$(fb_get_part_size "$p")"
+    if [[ -n "$psz" && "$psz" != "0x0" && "$psz" != "0" ]]; then
+      VERIFY_LIST+=("${p}=${psz}")
+    fi
+  done
+  GPT_ARGS=(
+    "$INSTALLER_DIR/gen_dual_gpt.py"
+    --userdata-size "$UDATA_SZ"
+    --esp-mib "$ESP_MIB"
+    --stage-layout "$STAGE_LAYOUT"
+    --out "$WORK_DIR/gpt_both0_dual.bin"
+  )
+  if [[ -n "$WIN_GB" ]]; then
+    GPT_ARGS+=(--win-gb "$WIN_GB")
+  else
+    GPT_ARGS+=(--ratio "$RATIO" --ratio-basis "$RATIO_BASIS")
+  fi
+  if [[ "${#EXTRA_LIST[@]}" -gt 0 ]]; then
+    EXTRA_CSV="$(IFS=,; echo "${EXTRA_LIST[*]}")"
+    GPT_ARGS+=(--extra-sizes "$EXTRA_CSV")
+    echo "[INFO] Detected existing dual-boot tail partitions; recovering total tail pool (--extra-sizes $EXTRA_CSV)"
+  fi
+  if [[ "${#VERIFY_LIST[@]}" -gt 0 ]]; then
+    VERIFY_CSV="$(IFS=,; echo "${VERIFY_LIST[*]}")"
+    GPT_ARGS+=(--verify-sizes "$VERIFY_CSV")
+  fi
+  if [[ -n "$BASE_GPT" ]]; then
+    GPT_ARGS+=(--base-gpt "$BASE_GPT")
+  fi
+  python3 "${GPT_ARGS[@]}"
   fastboot -s "$SERIAL" flash partition:0 "$WORK_DIR/gpt_both0_dual.bin"
   fastboot -s "$SERIAL" reboot bootloader
   sleep 4
@@ -564,7 +713,7 @@ if [[ "$ACTION" == "install" && "$MODE" == "dual" && "$REPARTITION" == "yes" ]];
     fastboot -s "$SERIAL" erase userdata
     fastboot -s "$SERIAL" erase metadata
   fi
-  echo "[OK] Dual-Boot GPT active (winesp + winstage + win11 verified in Fastboot)!"
+  echo "[OK] Adaptive Dual-Boot GPT active (layout=$STAGE_LAYOUT, winesp + win11 + winstage verified in Fastboot)!"
 else
   echo "[STEP 2/4] Skipping GPT repartition (action=$ACTION, mode=$MODE, repartition=$REPARTITION)."
 fi

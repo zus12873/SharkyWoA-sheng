@@ -129,6 +129,40 @@ def generate_unattend_xml(username: str, password: str, computer_name: str = "WI
 """
 
 
+def generate_boot_cfg(
+    lang: str = "zh",
+    default_os: str = "Windows 11",
+    timeout: int = 5,
+    title: str = "",
+) -> str:
+    """Generate initial winesp:\\sharky-boot.cfg for Sharky Boot Menu."""
+    norm_lang = "en" if lang.lower() == "en" else "zh"
+    def_raw = default_os.strip()
+    def_low = def_raw.lower()
+    remember_last = 0
+    if def_low == "last":
+        remember_last = 1
+        def_label = "Windows 11"
+    elif def_low in ("hyperos", "android", "miui"):
+        def_label = "HyperOS"
+    elif def_low in ("windows", "win11", "windows 11"):
+        def_label = "Windows 11"
+    else:
+        def_label = def_raw or "Windows 11"
+    timeout_val = max(0, min(60, int(timeout)))
+    lines = [
+        "# Sharky Boot Menu configuration (Xiaomi Pad 6S Pro / sheng)",
+        "# Keys: default=, timeout=, lang=zh|en, remember_last=0|1, once=windows|hyperos, title=",
+        f"default={def_label}",
+        f"timeout={timeout_val}",
+        f"lang={norm_lang}",
+        f"remember_last={remember_last}",
+    ]
+    if title.strip():
+        lines.append(f"title={title.strip()}")
+    return "\n".join(lines) + "\n"
+
+
 def generate_pe_install_cmd(
     mode: str,
     esp_part: int,
@@ -327,6 +361,11 @@ bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} debug off >> "%
 bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootdebug off >> "%LOG%" 2>&1
 bcdedit /store %ESP%\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
 xcopy /E /I /H /Y "%ESP%\\EFI" "W:\\WinSheng\\esp_backup\\EFI" >> "%LOG%" 2>&1
+if exist "%SRC%\\WinSheng\\sharky-boot.cfg.default" (
+    copy /Y "%SRC%\\WinSheng\\sharky-boot.cfg.default" "%ESP%\\sharky-boot.cfg" >> "%LOG%" 2>&1
+    if not exist "W:\\WinSheng\\esp_backup" mkdir "W:\\WinSheng\\esp_backup" 2>nul
+    copy /Y "%SRC%\\WinSheng\\sharky-boot.cfg.default" "W:\\WinSheng\\esp_backup\\sharky-boot.cfg" >> "%LOG%" 2>&1
+)
 
 set "UEFI_FLASH="
 if exist X:\\Windows\\System32\\WinShengUefiFlash.exe set "UEFI_FLASH=X:\\Windows\\System32\\WinShengUefiFlash.exe"
@@ -642,6 +681,11 @@ if exist "S:\\" (
     bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} recoveryenabled no >> "%LOG%" 2>&1
     bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{default}} bootstatuspolicy ignoreallfailures >> "%LOG%" 2>&1
     bcdedit /store S:\\EFI\\Microsoft\\Boot\\BCD /set {{bootmgr}} timeout 3 >> "%LOG%" 2>&1
+    if exist "%WIN_DRV%\\WinSheng\\esp_backup\\sharky-boot.cfg" (
+        copy /Y "%WIN_DRV%\\WinSheng\\esp_backup\\sharky-boot.cfg" "S:\\sharky-boot.cfg" >> "%LOG%" 2>&1
+    ) else if exist "%SRC%\\WinSheng\\sharky-boot.cfg.default" (
+        copy /Y "%SRC%\\WinSheng\\sharky-boot.cfg.default" "S:\\sharky-boot.cfg" >> "%LOG%" 2>&1
+    )
 )
 
 echo [5/7] Updating UEFI / Single-Slot Multi-OS boot slot in-place (auto-detecting boot_a/boot_b, preserving HyperOS)...
@@ -1034,10 +1078,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Generate WinSheng unattended Windows 11 26H2 ARM64 installer payload")
     ap.add_argument("--action", choices=["install", "update-drivers"], default="install", help="install (clean install) or update-drivers (preserve existing Windows & data)")
     ap.add_argument("--mode", choices=["dual", "single"], required=True, help="dual (preserve Android+userdata) or single")
-    ap.add_argument("--win-gb", type=int, default=64, help="Windows partition size in GB (dual-boot mode)")
+    ap.add_argument("--win-gb", type=int, default=64, help="Windows partition size in GB (dual-boot mode, informational)")
+    ap.add_argument("--stage-layout", choices=["tail", "classic"], default="tail", help="Dual-boot partition order: tail (30=winesp,31=win11,32=winstage) or classic (30=winesp,31=winstage,32=win11)")
+    ap.add_argument("--reclaim-stage", choices=["yes", "no"], default="no", help="Reclaim tail winstage (part 32) into C: (part 31) on first Windows boot")
+    ap.add_argument("--boot-lang", choices=["zh", "en"], default="zh", help="Sharky Boot Menu UI language (default: zh)")
+    ap.add_argument("--boot-default", default="Windows 11", help="Default OS in sharky-boot.cfg (Windows 11, HyperOS, or last)")
+    ap.add_argument("--boot-timeout", type=int, default=5, help="Boot menu countdown seconds (0..60, default: 5)")
+    ap.add_argument("--boot-title", default="", help="Optional custom title header in sharky-boot.cfg")
     ap.add_argument("--esp-part", type=int, default=0, help="GPT partition number for WINESP (0=auto: 30 dual / 27 single)")
-    ap.add_argument("--stage-part", type=int, default=0, help="GPT partition number for WINSTAGE (0=auto: 31 dual / 28 single)")
-    ap.add_argument("--win-part", type=int, default=0, help="GPT partition number for WIN11 (0=auto: 32 dual / 29 single)")
+    ap.add_argument("--stage-part", type=int, default=0, help="GPT partition number for WINSTAGE (0=auto: 32 tail / 31 classic / 28 single)")
+    ap.add_argument("--win-part", type=int, default=0, help="GPT partition number for WIN11 (0=auto: 31 tail / 32 classic / 29 single)")
     ap.add_argument("--username", default="sheng", help="Windows local administrator username")
     ap.add_argument("--password", default="", help="Windows password (empty allowed for auto-logon)")
     ap.add_argument("--index", type=int, default=0, help="WIM image index (0=auto-detect Pro / IoT Enterprise LTSC from ISO)")
@@ -1053,9 +1103,15 @@ def main() -> int:
     ap.add_argument("--stage-mb", type=int, default=6144, help="Size of winstage.img in MiB (default 6144)")
     args = ap.parse_args()
 
-    esp_part = args.esp_part or (30 if args.mode == "dual" else 27)
-    stage_part = args.stage_part or (31 if args.mode == "dual" else 28)
-    win_part = args.win_part or (32 if args.mode == "dual" else 29)
+    if args.mode == "dual":
+        default_esp = 30
+        default_win = 31 if args.stage_layout == "tail" else 32
+        default_stage = 32 if args.stage_layout == "tail" else 31
+    else:
+        default_esp, default_stage, default_win = 27, 28, 29
+    esp_part = args.esp_part or default_esp
+    stage_part = args.stage_part or default_stage
+    win_part = args.win_part or default_win
 
     repo_root = Path(__file__).resolve().parents[1]
     out_dir = args.out.resolve()
@@ -1115,6 +1171,32 @@ def main() -> int:
     gpt_guard_ps1 = repo_root / "scripts" / "Configure-GptGuard.ps1"
     if gpt_guard_ps1.is_file():
         shutil.copy2(gpt_guard_ps1, ws_dir / "Configure-GptGuard.ps1")
+    # Write default Sharky Boot Menu configuration for WINESP:\sharky-boot.cfg
+    boot_cfg_txt = generate_boot_cfg(
+        lang=args.boot_lang,
+        default_os=args.boot_default,
+        timeout=args.boot_timeout,
+        title=args.boot_title,
+    )
+    (ws_dir / "sharky-boot.cfg.default").write_text(boot_cfg_txt, encoding="utf-8")
+    print(f"[OK] Generated WinSheng/sharky-boot.cfg.default (lang={args.boot_lang}, default={args.boot_default}, timeout={args.boot_timeout}s)")
+    # Optional tail-stage reclaim flag (only safe when WIN11=31 immediately precedes WINSTAGE=32)
+    if args.action == "install" and args.mode == "dual" and args.reclaim_stage == "yes" and win_part == 31 and stage_part == 32:
+        (ws_dir / "reclaim_stage.flag").write_text(
+            f"win_part={win_part}\nstage_part={stage_part}\nstage_layout=tail\n",
+            encoding="ascii",
+        )
+        print("[OK] Enabled first-boot tail WINSTAGE reclaim into C: (WinSheng/reclaim_stage.flag)")
+    # Bundle Windows -> HyperOS one-click desktop switcher if present
+    switch_bat = repo_root / "tools" / "Switch-ToHyperOS.bat"
+    switch_ps1 = repo_root / "scripts" / "Switch-ToHyperOS.ps1"
+    if switch_bat.is_file() or switch_ps1.is_file():
+        (ws_dir / "tools").mkdir(parents=True, exist_ok=True)
+        if switch_bat.is_file():
+            shutil.copy2(switch_bat, ws_dir / "tools" / "Switch-ToHyperOS.bat")
+        if switch_ps1.is_file():
+            shutil.copy2(switch_ps1, ws_dir / "tools" / "Switch-ToHyperOS.ps1")
+        print("[OK] Bundled one-click HyperOS switcher into WinSheng/tools/")
     for sub in ("drivers", "firmware", "umd", "umd_x86", "tools", "compat"):
         src_sub = repo_root / "dist" / sub
         if src_sub.is_dir():
