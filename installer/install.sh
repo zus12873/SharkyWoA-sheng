@@ -646,7 +646,12 @@ fi
 fb_get_part_size() {
   local p="$1"
   fastboot -s "$SERIAL" getvar "partition-size:${p}" 2>&1 \
-    | awk -F: -v name="partition-size:${p}" 'index($0, name) { gsub(/^[ \t]+|[ \t\r]+$/, "", $3); print $3; exit }'
+    | awk -F: -v pfx="partition-size:${p}:" '
+        index($0, pfx) == 1 {
+          val = $3
+          gsub(/^[ \t]+|[ \t\r]+$/, "", val)
+          if (val ~ /^(0x[0-9a-fA-F]+|[0-9]+)$/) { print val; exit }
+        }'
 }
 
 FB_PROD="$(fastboot -s "$SERIAL" getvar product 2>&1 | awk -F: '/product:/{gsub(/^[ \t]+|[ \t\r]+$/, "", $2); print $2; exit}')"
